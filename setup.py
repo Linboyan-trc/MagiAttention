@@ -1,17 +1,3 @@
-# Copyright (c) 2025 SandAI. All Rights Reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import glob
 import importlib
 import importlib.resources
@@ -145,6 +131,87 @@ def nvcc_threads_args() -> list[str]:
     return ["--threads", nvcc_threads]
 
 
+
+####################################################################################################
+def prebuild_ffa_kernels() -> None:
+    if not is_in_wheel_stage():
+        return
+
+    if not PREBUILD_FFA:
+        print(f"{title_left_str}Skipping Prebuilding FFA JIT kernels{title_right_str}")
+        return
+
+    print(
+        f"{title_left_str}Prebuilding FFA JIT kernels (ref_block_size=None){title_right_str}"
+        "NOTE: this progress may take around 20~30 minute for the first time.\n"
+    )
+
+    # During build time, the package isn't installed yet. Fall back to source tree import.
+    if project_root not in sys.path:
+        sys.path.insert(0, project_root)
+    try:
+        from magi_attention.common.jit import env as jit_env
+        from magi_attention.functional._flex_flash_attn_jit import get_ffa_jit_spec
+    except ModuleNotFoundError as e:
+        raise RuntimeError(
+            f"Prebuild failed: cannot import {PACKAGE_NAME} during build. "
+            "Ensure source tree is available. Error: "
+        ) from e
+
+    # determine the combinations of prebuild options
+    directions = ["fwd", "bwd"]
+    head_dims = [64, 128]
+    compute_dtypes = [torch.bfloat16, torch.float16]
+    out_dtypes = [torch.float32, torch.bfloat16, torch.float16]
+    softcaps = [False, True]
+    disable_atomic_opts = [False, True]
+    deterministics = [False, True]
+
+    combos = itertools.product(
+        directions,
+        head_dims,
+        compute_dtypes,
+        out_dtypes,
+        softcaps,
+        disable_atomic_opts,
+        deterministics,
+    )
+
+    # prebuild the kernels in parallel for the determined options
+    def _build_one(args):
+        direction, h, cdtype, odtype, sc, da, det = args
+        spec, uri = get_ffa_jit_spec(
+            arch=(9, 0),
+            direction=direction,
+            head_dim=h,
+            compute_dtype=cdtype,
+            output_dtype=odtype,
+            softcap=sc,
+            disable_atomic_reduction=da,
+            deterministic=det,
+            ref_block_size=None,
+        )
+        spec.build()
+        src_dir = (jit_env.MAGI_ATTENTION_JIT_DIR / uri).resolve()
+        dst_dir = (jit_env.MAGI_ATTENTION_AOT_DIR / uri).resolve()
+        if src_dir.exists():
+            shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
+        return uri
+
+    with ThreadPoolExecutor(max_workers=PREBUILD_FFA_JOBS) as ex:
+        futs = {ex.submit(_build_one, c): c for c in combos}
+        for fut in as_completed(futs):
+            c = futs[fut]
+            try:
+                uri = fut.result()
+                print(f"Prebuilt: {uri}")
+            except Exception as e:
+                print(f"Prebuild failed for {c}: {e}")
+
+
+prebuild_ffa_kernels()
+
+####################################################################################################
 def init_ext_modules() -> None:
     if is_in_info_stage():
         print(f"\n{torch.__version__=}\n")
@@ -372,87 +439,7 @@ def build_magi_attn_comm_module(
     )
 
 
-def prebuild_ffa_kernels() -> None:
-    if not is_in_wheel_stage():
-        return
-
-    if not PREBUILD_FFA:
-        print(f"{title_left_str}Skipping Prebuilding FFA JIT kernels{title_right_str}")
-        return
-
-    print(
-        f"{title_left_str}Prebuilding FFA JIT kernels (ref_block_size=None){title_right_str}"
-        "NOTE: this progress may take around 20~30 minute for the first time.\n"
-    )
-
-    # During build time, the package isn't installed yet. Fall back to source tree import.
-    if project_root not in sys.path:
-        sys.path.insert(0, project_root)
-    try:
-        from magi_attention.common.jit import env as jit_env
-        from magi_attention.functional._flex_flash_attn_jit import get_ffa_jit_spec
-    except ModuleNotFoundError as e:
-        raise RuntimeError(
-            f"Prebuild failed: cannot import {PACKAGE_NAME} during build. "
-            "Ensure source tree is available. Error: "
-        ) from e
-
-    # determine the combinations of prebuild options
-    directions = ["fwd", "bwd"]
-    head_dims = [64, 128]
-    compute_dtypes = [torch.bfloat16, torch.float16]
-    out_dtypes = [torch.float32, torch.bfloat16, torch.float16]
-    softcaps = [False, True]
-    disable_atomic_opts = [False, True]
-    deterministics = [False, True]
-
-    combos = itertools.product(
-        directions,
-        head_dims,
-        compute_dtypes,
-        out_dtypes,
-        softcaps,
-        disable_atomic_opts,
-        deterministics,
-    )
-
-    # prebuild the kernels in parallel for the determined options
-    def _build_one(args):
-        direction, h, cdtype, odtype, sc, da, det = args
-        spec, uri = get_ffa_jit_spec(
-            arch=(9, 0),
-            direction=direction,
-            head_dim=h,
-            compute_dtype=cdtype,
-            output_dtype=odtype,
-            softcap=sc,
-            disable_atomic_reduction=da,
-            deterministic=det,
-            ref_block_size=None,
-        )
-        spec.build()
-        src_dir = (jit_env.MAGI_ATTENTION_JIT_DIR / uri).resolve()
-        dst_dir = (jit_env.MAGI_ATTENTION_AOT_DIR / uri).resolve()
-        if src_dir.exists():
-            shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
-        return uri
-
-    with ThreadPoolExecutor(max_workers=PREBUILD_FFA_JOBS) as ex:
-        futs = {ex.submit(_build_one, c): c for c in combos}
-        for fut in as_completed(futs):
-            c = futs[fut]
-            try:
-                uri = fut.result()
-                print(f"Prebuilt: {uri}")
-            except Exception as e:
-                print(f"Prebuild failed for {c}: {e}")
-
-
-# optionally prebuild FFA JIT kernels (ref_block_size=None)
-prebuild_ffa_kernels()
-
-
-# build ext modules
+# 1. 指定需要编译的模块
 ext_modules = []
 if not SKIP_CUDA_BUILD:
     # init before building any ext module
@@ -493,22 +480,11 @@ if not SKIP_CUDA_BUILD:
 else:
     print(f"{title_left_str}Skipping CUDA build{title_right_str}")
 
-
-# init cmdclass
-
-
+####################################################################################################
+# 1. 指定c/c++, cuda的编译器
+# 1.1 所以这个MagiAttnBuildExtension只是比BuildExtension多了一个判断
+# 1.1 判断现在是不是在打包成.whl，来决定把编译产物放在项目目录下的build还是tmp
 class MagiAttnBuildExtension(BuildExtension):
-    """
-    A BuildExtension that switches its behavior based on the command.
-
-    - For development installs (`pip install -e .`), it caches build artifacts
-      in the local `./build` directory for faster re-compilation.
-
-    - For building a distributable wheel (`python -m build --wheel`), it uses
-      the default temporary directory behavior of PyTorch's BuildExtension to
-      ensure robust and correct packaging.
-    """
-
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
 
@@ -531,27 +507,43 @@ class MagiAttnBuildExtension(BuildExtension):
                 "Wheel build mode detected: Using default temporary directories in /tmp/ for robust packaging."
             )
 
-
-cmdclass = {"bdist_wheel": _bdist_wheel, "build_ext": MagiAttnBuildExtension}
-
-
-# setup
+####################################################################################################
+# 1. 设置
 setup(
+    # 1. 把整个项目打包成"magi_attention"模块
+    # 1. 自动查找并包含MagiAttention项目中的Python包，也就是有__init__.py的目录
+    # 1.1 这里其实只在example, exps, magi_attentio下面找Python包
+    # 1.2 example下没有__init__.py文件，所以只在exps, magi_attentio下面找Python包
     name=PACKAGE_NAME,
     packages=find_namespace_packages(
         exclude=(
+            "assets",
             "build",
-            "tests",
             "dist",
             "docs",
-            "tools",
-            "assets",
             "scripts",
+            "tests",
+            "tools",
         )
     ),
-    # package data is defined in pyproject.toml
     long_description=long_description,
     long_description_content_type="text/markdown",
+
+    # 2. 指定整个项目运行所需要提前编译的包
+    # 2. ext_modules指定运行项目前需要提前编译的模块
+    # 2. 如果不执行setup.py编译一下，直接运行本项目，会无法运行
+    # 2.1 ext_modules起初为c/c++代码设计，用意是setup会自动用gcc/g++编译好ext_modules指定的c/c++代码，然后让python去调用编译好的代码，获得高性能
+    # 2.1 本质就是对于需要高性能计算的部分，用c/c++的编译方式代替python代码的解释方式，获得更高性能的汇编代码
     ext_modules=ext_modules,
-    cmdclass=cmdclass,
+
+    # 3. 指定编译器，来编译ext_modules中指定的需要提前编译的模块
+    # 3.1 如果是纯c/c++代码，只需要给出ext_modules就可以
+    # 3.2 但是这里会涉及cuda代码，所以需要专门指定一下编译器，使得可以同时编译c/c++和cuda代码
+    # 3.3 先用build_ext编译
+    # 3.3 在用bdist_wheel打包放到/dist
+    # 3.3 最后pip install dist/magi_attention.whl就将本项目作为依赖安装到环境中了
+    cmdclass={
+        "build_ext": MagiAttnBuildExtension,
+        "bdist_wheel": _bdist_wheel
+    },
 )
